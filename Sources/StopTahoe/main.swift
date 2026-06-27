@@ -75,6 +75,7 @@ private enum Profile {
 final class GuardModel: ObservableObject {
     @Published var isBlocking = false
     @Published var deferralDays = Profile.maxDeferralDays
+    @Published var nagsSilenced = false
 
     private let stateKey = "stopTahoe.lastActionWasBlock"
     private let daysKey = "stopTahoe.deferralDays"
@@ -107,6 +108,26 @@ final class GuardModel: ObservableObject {
             deferralDays = delay
         }
         UserDefaults.standard.set(isBlocking, forKey: stateKey)
+
+        // Nags are silenced when automatic update checking is off. Read it from the
+        // same tool the toggle uses, so the menu always matches reality. This read
+        // needs no root.
+        if let out = capture("/usr/sbin/softwareupdate", ["--schedule"]) {
+            nagsSilenced = out.localizedCaseInsensitiveContains("turned off")
+        }
+    }
+
+    private func capture(_ path: String, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        p.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return p.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil
     }
 
     func enableBlocking() {
@@ -140,6 +161,40 @@ final class GuardModel: ObservableObject {
 
     func openProfilesSettings() {
         openProfilesPane(after: 0)
+    }
+
+    func silenceNags() {
+        guard runAdmin("/usr/sbin/softwareupdate --schedule off") else {
+            alert("Couldn't change setting", "The admin prompt was cancelled or failed. Nothing was changed.")
+            return
+        }
+        refreshFromSystem()
+        alert(
+            "macOS update nags silenced",
+            "Automatic OS update checking is now off, so you won't be nagged about macOS Tahoe.\n\nApp Store app updates are unaffected and keep updating. To get a macOS security update, open System Settings ▸ General ▸ Software Update and check manually, or re-enable checks from this menu."
+        )
+    }
+
+    func enableUpdateChecks() {
+        guard runAdmin("/usr/sbin/softwareupdate --schedule on") else {
+            alert("Couldn't change setting", "The admin prompt was cancelled or failed. Nothing was changed.")
+            return
+        }
+        refreshFromSystem()
+        alert("Automatic update checks re-enabled", "macOS will check for updates again — including offering the Tahoe upgrade.")
+    }
+
+    // Runs a command as root via the standard macOS admin password prompt.
+    private func runAdmin(_ command: String) -> Bool {
+        let script = "do shell script \"\(command)\" with administrator privileges"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
     }
 
     private func openProfilesPane(after delay: Double) {
@@ -189,11 +244,23 @@ struct MenuView: View {
                     }
                 }
             }
-            Button("Recheck status") { model.refreshFromSystem() }
             Button("Open Profiles in System Settings") { model.openProfilesSettings() }
 
             Divider()
-            Text("App Store + minor security updates stay enabled")
+
+            if model.nagsSilenced {
+                Text("Update nags: silenced (OS checks off)")
+                Button("Re-enable OS update checks") { model.enableUpdateChecks() }
+            } else {
+                Text("Update nags: active")
+                Button("Silence macOS update nags…") { model.silenceNags() }
+            }
+            Button("Recheck status") { model.refreshFromSystem() }
+
+            Divider()
+            Text(model.nagsSilenced
+                 ? "App Store apps still update. Check OS updates manually."
+                 : "App Store + minor security updates stay enabled")
                 .font(.caption)
             Button("Quit") { NSApp.terminate(nil) }
         }
