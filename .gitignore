@@ -1,0 +1,11 @@
+# Build output
+StopTahoeUpdates.app/
+*.mobileconfig
+
+# macOS
+.DS_Store
+
+# Xcode/SwiftPM (if you migrate later)
+.build/
+*.xcuserstate
+DerivedData/
