@@ -76,9 +76,12 @@ final class GuardModel: ObservableObject {
     @Published var isBlocking = false
     @Published var deferralDays = Profile.maxDeferralDays
     @Published var nagsSilenced = false
+    @Published var discoveryBlocked = false
 
     private let stateKey = "stopTahoe.lastActionWasBlock"
     private let daysKey = "stopTahoe.deferralDays"
+    private let hostsMarker = "# StopTahoe-hosts-block BEGIN"
+    private let updateHosts = ["gdmf.apple.com", "mesu.apple.com", "swscan.apple.com", "swdist.apple.com"]
 
     init() {
         isBlocking = UserDefaults.standard.bool(forKey: stateKey)
@@ -115,6 +118,25 @@ final class GuardModel: ObservableObject {
         if let out = capture("/usr/sbin/softwareupdate", ["--schedule"]) {
             nagsSilenced = out.localizedCaseInsensitiveContains("turned off")
         }
+
+        if let hosts = try? String(contentsOfFile: "/etc/hosts", encoding: .utf8) {
+            discoveryBlocked = hosts.contains(hostsMarker)
+        }
+
+        if nagsSilenced { clearUpdateBadge() }
+    }
+
+    private func clearUpdateBadge() {
+        let current = capture(
+            "/usr/bin/defaults",
+            ["read", "com.apple.systempreferences", "AttentionPrefBundleIDs"]
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current == nil || current == "0" { return }
+        _ = capture(
+            "/usr/bin/defaults",
+            ["write", "com.apple.systempreferences", "AttentionPrefBundleIDs", "0"]
+        )
+        _ = capture("/usr/bin/killall", ["Dock"])
     }
 
     private func capture(_ path: String, _ args: [String]) -> String? {
@@ -163,15 +185,25 @@ final class GuardModel: ObservableObject {
         openProfilesPane(after: 0)
     }
 
+    private let softwareUpdatePlist = "/Library/Preferences/com.apple.SoftwareUpdate"
+
     func silenceNags() {
-        guard runAdmin("/usr/sbin/softwareupdate --schedule off") else {
+        let commands = [
+            "/usr/sbin/softwareupdate --schedule off",
+            "/usr/bin/defaults write \(softwareUpdatePlist) LastUpdatesAvailable -int 0",
+            "/usr/bin/defaults write \(softwareUpdatePlist) LastRecommendedUpdatesAvailable -int 0",
+            "/usr/bin/defaults delete \(softwareUpdatePlist) RecommendedUpdates 2>/dev/null || true"
+        ].joined(separator: "; ")
+        guard runAdmin(commands) else {
             alert("Couldn't change setting", "The admin prompt was cancelled or failed. Nothing was changed.")
             return
         }
+        clearUpdateBadge()
+        refreshMenuBar()
         refreshFromSystem()
         alert(
             "macOS update nags silenced",
-            "Automatic OS update checking is now off, so you won't be nagged about macOS Tahoe.\n\nApp Store app updates are unaffected and keep updating. To get a macOS security update, open System Settings ▸ General ▸ Software Update and check manually, or re-enable checks from this menu."
+            "Automatic OS update checking is now off and the badges are cleared.\n\nNote: macOS re-scans at each login and will re-detect the Tahoe upgrade, so the \"1 update\" count in the  menu can come back. To keep it gone for good, use \"Block macOS update discovery\" below.\n\nApp Store app updates are unaffected and keep updating."
         )
     }
 
@@ -182,6 +214,65 @@ final class GuardModel: ObservableObject {
         }
         refreshFromSystem()
         alert("Automatic update checks re-enabled", "macOS will check for updates again — including offering the Tahoe upgrade.")
+    }
+
+    func blockUpdateDiscovery() {
+        let hostLines = updateHosts.map { "echo \"0.0.0.0 \($0)\"" }.joined(separator: "\n  ")
+        let script = """
+        sed -i '' '/# StopTahoe-hosts-block BEGIN/,/# StopTahoe-hosts-block END/d' /etc/hosts
+        {
+          echo "# StopTahoe-hosts-block BEGIN"
+          \(hostLines)
+          echo "# StopTahoe-hosts-block END"
+        } >> /etc/hosts
+        dscacheutil -flushcache
+        killall -HUP mDNSResponder 2>/dev/null || true
+        defaults write /Library/Preferences/com.apple.SoftwareUpdate LastUpdatesAvailable -int 0
+        defaults write /Library/Preferences/com.apple.SoftwareUpdate LastRecommendedUpdatesAvailable -int 0
+        defaults delete /Library/Preferences/com.apple.SoftwareUpdate RecommendedUpdates 2>/dev/null || true
+        """
+        guard runAdminScript(script) else {
+            alert("Couldn't change setting", "The admin prompt was cancelled or failed. Nothing was changed.")
+            return
+        }
+        clearUpdateBadge()
+        refreshMenuBar()
+        refreshFromSystem()
+        alert(
+            "Update discovery blocked",
+            "macOS can no longer reach Apple's update-availability service, so it won't re-detect the Tahoe upgrade and the \"1 update\" badge is now cleared.\n\nTrade-off: no macOS update — including minor security ones — will be discovered until you turn this off. App Store apps still update normally."
+        )
+    }
+
+    func unblockUpdateDiscovery() {
+        let script = """
+        sed -i '' '/# StopTahoe-hosts-block BEGIN/,/# StopTahoe-hosts-block END/d' /etc/hosts
+        dscacheutil -flushcache
+        killall -HUP mDNSResponder 2>/dev/null || true
+        """
+        guard runAdminScript(script) else {
+            alert("Couldn't change setting", "The admin prompt was cancelled or failed. Nothing was changed.")
+            return
+        }
+        refreshMenuBar()
+        refreshFromSystem()
+        alert("Update discovery restored", "macOS can reach Apple's update service again and will discover OS updates — including offering the Tahoe upgrade.")
+    }
+
+    private func refreshMenuBar() {
+        _ = capture("/usr/bin/killall", ["SystemUIServer"])
+        _ = capture("/usr/bin/killall", ["ControlCenter"])
+    }
+
+    func recheck() {
+        refreshMenuBar()
+        refreshFromSystem()
+    }
+
+    private func runAdminScript(_ script: String) -> Bool {
+        let url = profilePath.deletingLastPathComponent().appendingPathComponent("action.sh")
+        do { try script.write(to: url, atomically: true, encoding: .utf8) } catch { return false }
+        return runAdmin("/bin/sh '\(url.path)'")
     }
 
     // Runs a command as root via the standard macOS admin password prompt.
@@ -255,7 +346,15 @@ struct MenuView: View {
                 Text("Update nags: active")
                 Button("Silence macOS update nags…") { model.silenceNags() }
             }
-            Button("Recheck status") { model.refreshFromSystem() }
+
+            if model.discoveryBlocked {
+                Text("Update discovery: BLOCKED (badge stays gone)")
+                Button("Unblock macOS update discovery") { model.unblockUpdateDiscovery() }
+            } else {
+                Text("Update discovery: allowed")
+                Button("Block macOS update discovery…") { model.blockUpdateDiscovery() }
+            }
+            Button("Recheck status & refresh menu bar") { model.recheck() }
 
             Divider()
             Text(model.nagsSilenced

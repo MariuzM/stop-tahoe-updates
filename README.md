@@ -37,6 +37,22 @@ discovery, so no more Tahoe notifications.
 There is no supported way to mute *only* the Tahoe nag while keeping security-update nags — major
 and minor updates share the same channel.
 
+## Tool 3 — Block update discovery (kills the "1 update" badge for good)
+
+Even with nags silenced, macOS re-scans at every login, re-detects Tahoe, and shows a **"1 update"
+badge** in the  menu and a red dot on the System Settings icon. Editing the cached count doesn't
+stick — the daemon overwrites it on the next scan. The only reliable lever on a non-MDM Mac is to
+stop the discovery itself:
+
+- **Block macOS update discovery…** — points Apple's update-availability hosts (`gdmf.apple.com`,
+  `mesu.apple.com`, `swscan.apple.com`, `swdist.apple.com`) to `0.0.0.0` in `/etc/hosts` (inside a
+  removable marker block), flushes DNS, clears the cached count, and relaunches the menu bar so the
+  badge disappears immediately — no logout.
+- **Unblock macOS update discovery** — removes the block and flushes DNS. Fully reversible.
+
+Trade-off: while blocked, macOS discovers **no** OS updates, including minor security ones. App
+Store apps still update. To check for a security update, unblock, check manually, then re-block.
+
 ## Why approval is manual
 
 Apple blocks installing configuration profiles from the command line on non-MDM Macs. The app
@@ -63,7 +79,10 @@ To launch at login: System Settings ▸ General ▸ Login Items ▸ add `StopTah
 - **Silence macOS update nags…** → turns off automatic OS update checking (admin prompt). App Store
   apps keep updating; you check OS updates manually.
 - **Re-enable OS update checks** → turns automatic checking back on.
-- **Recheck status** → re-reads the real state (no admin needed) and updates the menu.
+- **Block macOS update discovery…** → blocks Apple's update hosts in `/etc/hosts` (admin prompt) so
+  the "1 update" badge stays gone. **Unblock macOS update discovery** reverses it.
+- **Recheck status & refresh menu bar** → re-reads the real state and relaunches the menu bar so the
+  OS badges re-sync live.
 
 ## Notes / limitations
 
